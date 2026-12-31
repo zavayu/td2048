@@ -49,8 +49,10 @@ Running log of decisions made while building this project, per the task's
   with a fresh array instead of mutating it, and returns the pre-spawn board
   in `MoveResult` so the UI can animate slides/merges before the spawn appears.
 - **Phase 3 fast path**: training adds a Numba-jitted simulator for speed; it
-  is validated against the reference engine (same seed ⇒ same games) so the
-  engine remains the single source of truth for correctness.
+  is validated against the reference engine for *rule equivalence* (same board
+  + direction ⇒ same result board, score, and legality) rather than identical
+  RNG streams — see the Phase 3 section for why. The engine remains the single
+  source of truth for correctness.
 - **Project layout**: package `tile2048/` (engine, ui, agents, train, evaluate),
   root entry scripts `play.py` / `train.py` / `evaluate.py` (the "one command
   each to play, train, evaluate" requirement), `tests/`, `results/`
@@ -95,3 +97,47 @@ Running log of decisions made while building this project, per the task's
 - **Phase 4 hooks kept open**: `GameUI` delegates all rules to the engine and
   keeps move application in one method (`try_move`), so Watch-AI auto-play and
   hint overlays can drive the same path later.
+
+## Learning agents (Phase 3)
+
+- **Fast simulator representation** (`tile2048/fast.py`): boards are flat
+  `int32[16]` arrays of *log2 codes* (0 = empty, k = tile 2^k). Codes make
+  n-tuple pattern encoding a base-16 digit pack and merges a `+1`; scores stay
+  in value space (`2**code`) so they match the engine exactly. Codes above
+  `MAX_CODE = 17` are clamped — unreachable in real games (a 2^17 tile needs
+  ~65k spawned tiles) and it keeps int32 arithmetic safe.
+- **Splitmix64 RNG inside Numba**: numpy's PCG64 cannot cross the JIT
+  boundary cheaply, so games use a seedable splitmix64 stream that lives
+  entirely in compiled code. Spawn *distributions* are identical to the engine
+  (uniform empty cell, 2 w.p. 0.9 / 4 w.p. 0.1) but *streams* differ, so
+  validation is rule-equivalence based (`tests/test_fast.py`), plus statistical
+  checks of the spawn distribution.
+- **Two Numba dispatch traps found and fixed** (both would have corrupted
+  games silently):
+  1. *int64 re-dispatch*: a pinned `(uint64,)` signature on every
+     state-carrying kernel (`splitmix64`, `spawn`, `initial_board`) — without
+     it, numba retypes the Python `int` it returns as `int64` on the way back
+     in, switching to signed arithmetic mid-stream.
+  2. *uint64 % int32*: numba follows numpy promotion and routes through
+     int64, so draws ≥ 2^63 (about half of all splitmix64 outputs) yield
+     negative C-style remainders. Every modulus now casts the divisor to
+     `uint64` explicitly. Caught by a replay-parity test (jitted loop vs
+     exact Python arithmetic diverged at 87 vs 133 steps).
+- **Aliasing-safe `apply_move`**: `changed` is computed in *work* space
+  (before un-orienting into `out`), so `out` may alias `board` — the game
+  loops reuse one buffer for both.
+- **n-tuple network**: 19 tuples (4 rows, 4 cols, 9 2×2 blocks, 2 diagonals),
+  each a `65536`-entry float32 table indexed by the tuple's four cell codes
+  packed base-16 (codes clamped to ≤ 14 for the network). D4 symmetry via
+  8-way augmentation: the shared table is evaluated and updated on all 8
+  orientations of every board, which makes V exactly D4-invariant.
+- **TD learning on afterstates**: V is defined on afterstates (board right
+  after a move, before spawn). The policy is greedy on afterstates
+  (`argmax V`); the TD(0) correction for afterstate A_k is applied one step
+  later, when A_{k+1} is reached: `delta = r_{k+1} + γ·V(A_{k+1}) − V(A_k)`
+  (r = score gained by the move into A_{k+1}). TD(λ) ("temporal coherence")
+  adds eligibility traces on top of the same schedule. No hand-coded strategy
+  anywhere in the value function — the only hand-coded policy is the
+  explicitly-labelled *baseline* greedy heuristic.
+- **Throughput**: ~4,500 random-policy games/sec through the Python boundary;
+  training/evaluation batch games inside jitted chunk kernels to amortize it.
