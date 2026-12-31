@@ -126,6 +126,16 @@ Running log of decisions made while building this project, per the task's
 - **Aliasing-safe `apply_move`**: `changed` is computed in *work* space
   (before un-orienting into `out`), so `out` may alias `board` — the game
   loops reuse one buffer for both.
+- **Probe-buffer aliasing bug (found by the train-vs-play diff harness)**:
+  `_play_batch`'s greedy path reused its board buffer `tmp` as `_pick_move`'s
+  probe scratch — and since `board = tmp` from move 2 on, probe #1 overwrote
+  the very board probes #2..n read, silently deflating every greedy game
+  (avg ~1717 instead of the correct ~3154 on the same 512 seeds).  Fixed with
+  a dedicated `scratch` buffer; policy selection now lives in a single shared
+  kernel (`_select_move`) used by both the evaluator and the training data
+  generator, so the two can never drift apart again.  Pinned by
+  `tools/diff_train_play.py` and two regression tests (greedy-vs-reference
+  and train-vs-play at α=0).
 - **n-tuple network**: 19 tuples (4 rows, 4 cols, 9 2×2 blocks, 2 diagonals),
   each a `65536`-entry float32 table indexed by the tuple's four cell codes
   packed base-16 (codes clamped to ≤ 14 for the network). D4 symmetry via
@@ -141,3 +151,43 @@ Running log of decisions made while building this project, per the task's
   explicitly-labelled *baseline* greedy heuristic.
 - **Throughput**: ~4,500 random-policy games/sec through the Python boundary;
   training/evaluation batch games inside jitted chunk kernels to amortize it.
+- **Expectimax on the learned V**: level-by-level tree in flat arrays (no
+  recursion); MAX nodes on player boards, CHANCE nodes on afterstates,
+  leaves at `2·depth−1` scored by `r + V` (V = 0 on dead boards). Node cap
+  262,144 (worst-case depth-3 tree is ~63k, so ~4× headroom; an overflowing
+  node degrades to a leaf instead of crashing). Deterministic: root options
+  keep `legal_moves` order and the kernel uses strict `>`, so the first max
+  wins. The whole root choice (build + back-prop + argmax) runs in one njit
+  helper over scratch buffers that are fully overwritten per call — one
+  buffer set, shared across games. Validated against a pure-Python
+  reference tree (`tools/smoke_expectimax_ref.py`, 24 boards × depths 1–2,
+  all match).
+- **Checkpointing**: `save_checkpoint`/`load_checkpoint` (npz). `None`
+  traces/stamps are *omitted*, not saved as `None` — a `None` array in npz
+  becomes an object array that cannot load with `allow_pickle=False` (this
+  bit once; the fix is the `{} if None else {...}` idiom in the savez call).
+  `train.py` writes checkpoints atomically (tmp + `os.replace`) after every
+  batch, so a crash loses at most one batch and `--resume` regenerates the
+  exact same seed stream (`derive_seeds` is a pure function of
+  `(base, game_index)`).
+- **Seed hygiene**: three disjoint fixed blocks — training stage 1
+  (100,000,000), stage 2 (900,000,000), eval probes/final eval
+  (5,000,000,000 probes / 7,000,000,000 final). Training never sees eval
+  games; every reported number is reproducible from `(seed_base, n)`.
+- **Training stages** (`train.py`): TD(0) on uniform-random behaviour data
+  first (broad afterstate coverage while V is poor), then TD(λ) with
+  replacing traces on **on-policy** data — the learned n-tuple policy itself
+  plays the training games (the same `_select_move` kernel the evaluator
+  uses, pinned by a regression test), with the target bootstrapping from V
+  in both stages, so no hand-coded strategy ever enters the value function.
+  The earlier greedy-behaviour variant was *measured* to degrade the
+  stage-1 policy: a 200k-game run's eval average fell 12,541 → ~4,504
+  monotonically through stage 2, because off-policy TD(λ) on narrow greedy
+  data pulls V toward greedy's own value distribution.  γ=1 (afterstate MDP
+  is undiscounted), λ=0.8, α tuned empirically. Learning curve = one probe
+  (512 fixed eval games, learned policy) per batch, appended to
+  `results/curves/train_curve.csv`.
+- **Evaluation** (`evaluate.py`): all fast agents share one 1000-game seed
+  block (paired comparison); expectimax gets a smaller, *stated* game count
+  (it is ~2 orders of magnitude slower per move) and the table also reports
+  board states visited. Only measured numbers are written anywhere.
