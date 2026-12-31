@@ -1,0 +1,7 @@
+# Pinned for Python 3.14 on Windows x64 (see DECISIONS.md for rationale).
+# Install with:  .venv\Scripts\python.exe -m pip install -r requirements.txt
+numpy==2.5.5
+numba==0.68.1
+llvmlite==0.50.0
+pygame-ce==2.5.9
+pytest==9.2.0

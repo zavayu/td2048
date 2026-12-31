@@ -1,0 +1,12 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# Generated artifacts
+results/
+*.tmp
+tile2048_best.json
+*.pylintrc.tmp
