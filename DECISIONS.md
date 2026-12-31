@@ -56,3 +56,42 @@ Running log of decisions made while building this project, per the task's
   each to play, train, evaluate" requirement), `tests/`, `results/`
   (generated artifacts, git-ignored), `models/` (final trained weights
   committed so the AI is playable without retraining).
+
+## UI (Phase 2)
+
+- **Animations come from the engine, not re-derived rules**: `slide_row_with_map`
+  was added to the engine (same merge semantics as `slide_row_left`, plus a
+  `dest` map telling where each tile went). The UI plans slides/merges with it
+  using the engine's own orientation code, so the animation can never disagree
+  with the rules. `Game.move`'s replace-never-mutate board contract lets the UI
+  hold the pre-move board for slide sources while the game state advances.
+- **Original timings** (from upstream `style/main.css`, extracted in Phase 1
+  research): slide 100 ms, merged-tile pop 200 ms and new-tile appear 200 ms
+  (scale 0→1.2→1 and 0→1 with fade), score "+N" floats for 600 ms. Input is
+  locked while an animation runs (`anim_done()`), matching the original's feel.
+- **Original palette** (exact values from the same CSS): page `#faf8ef`, text
+  `#776e65`, bright text `#f9f6f2`, board/score boxes `#bbada0`, empty cells
+  `rgba(238,228,218,.35)` composited over the board, tiles `#eee4da … #edc22e`
+  with super tiles `#3c3a32`, buttons `#8f7a66`, win overlay tint
+  `rgba(237,194,46,.5)`.
+- **Resizable window**: layout is recomputed from the surface size every frame
+  (`GameUI._layout`), driven by `pygame.VIDEORESIZE` + `set_mode(..., RESIZABLE)`
+  (pygame-ce 2.5.9 has no `pygame.event.VideoResize` class; the raw event type
+  `pygame.VIDEORESIZE` = 32769 is used). The board is the fundamental unit:
+  cell size solves `4.7·cell ≤ width` and `6.8·cell ≤ height` so every element
+  (header, boxes, buttons, help line) scales proportionally at any window shape.
+- **Best score** persists to `tile2048_best.json` (git-ignored) after every
+  move that beats it; a missing/corrupt file degrades to 0, a failed write is
+  not fatal.
+- **Undo** pops engine snapshots (board, score, win flag, RNG state) taken
+  *before* each legal move, so replaying the same moves after an undo yields
+  the identical game — covered by a dedicated test.
+- **Keys**: arrows + WASD to move, U/Backspace undo, N new game, Esc quit;
+  mouse buttons for Undo / New Game / "Keep going" on the overlays.
+- **Headless testing**: unit tests use `SDL_VIDEODRIVER=dummy` and a fake
+  animation clock (instant, deterministic); `tools/ui_smoke.py` additionally
+  exercises real rendering — every animation phase, both resize directions,
+  and the win/game-over overlays.
+- **Phase 4 hooks kept open**: `GameUI` delegates all rules to the engine and
+  keeps move application in one method (`try_move`), so Watch-AI auto-play and
+  hint overlays can drive the same path later.

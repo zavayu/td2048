@@ -116,6 +116,40 @@ def slide_row_left(row: np.ndarray) -> Tuple[np.ndarray, int]:
     return np.array(out, dtype=np.int32), gained
 
 
+def slide_row_with_map(row: np.ndarray) -> Tuple[np.ndarray, int, list]:
+    """Like :func:`slide_row_left`, but also reports where every tile went.
+
+    Returns ``(new_row, score_gained, dest)`` where ``dest[i]`` is the index
+    in ``new_row`` of the tile that started at ``row[i]`` (``-1`` for empty
+    cells).  When two tiles merge, both source indices point at the same
+    destination slot.  The UI uses this to animate slides and merges without
+    re-implementing any merge logic.
+    """
+    tiles = [(i, int(v)) for i, v in enumerate(row) if v != 0]
+    out = []
+    dest = [-1] * BOARD_SIZE
+    gained = 0
+    slot = 0
+    k = 0
+    while k < len(tiles):
+        i, v = tiles[k]
+        if k + 1 < len(tiles) and tiles[k + 1][1] == v:
+            merged = v * 2
+            out.append(merged)
+            gained += merged
+            dest[i] = slot
+            dest[tiles[k + 1][0]] = slot
+            slot += 1
+            k += 2
+        else:
+            out.append(v)
+            dest[i] = slot
+            slot += 1
+            k += 1
+    out.extend([0] * (BOARD_SIZE - len(out)))
+    return np.array(out, dtype=np.int32), gained, dest
+
+
 def apply_move(board: np.ndarray, direction: Direction) -> Tuple[np.ndarray, int, bool]:
     """Apply *direction* to *board* without touching it.
 
