@@ -357,3 +357,116 @@ def test_watch_keys_route(tmp_path):
     assert not np.array_equal(ui._game.board, board0)
     ui._handle_key(pygame.K_h)  # hint key
     assert ui._hint is not None
+
+
+# ------------------------------------------------- clicks & help strip fit
+
+def button_center(button):
+    """pygame center point of a layout button (rects are plain tuples)."""
+    import pygame
+    return pygame.Rect(*button.rect).center
+
+
+def ensure_fonts():
+    """Init pygame's font subsystem (headless tests skip ``_setup()``)."""
+    import pygame
+    pygame.font.init()
+
+
+def test_click_main_row_buttons(tmp_path):
+    """Regression: clicking the button row used to raise AttributeError."""
+    ui, clock = make_ui(tmp_path, seed=81)
+    d = first_legal(ui._game)
+    clock[0] += ANIM_TOTAL_MS
+    assert ui.try_move(d)
+    clock[0] += ANIM_TOTAL_MS
+    lay = ui._layout()
+    ui._mouse = button_center(next(b for b in lay.buttons
+                                   if b.action == "undo"))
+    ui._handle_click()
+    assert len(ui._undo_stack) == 0  # the Undo button fired
+    ui._mouse = button_center(next(b for b in lay.buttons
+                                   if b.action == "new"))
+    ui._handle_click()
+    assert ui._game.score == 0  # New Game fired
+
+
+def test_click_hint_button(tmp_path):
+    ui, _ = make_ui(tmp_path, seed=82, agent=FakeAgent())
+    ui._mouse = button_center(next(b for b in ui._layout().buttons
+                                   if b.action == "hint"))
+    ui._handle_click()
+    assert ui._hint is not None
+
+
+def test_overlay_button_click_works(tmp_path):
+    """Overlay buttons sit on the board and win the click test."""
+    ui, clock = make_ui(tmp_path, seed=83)
+    d = first_legal(ui._game)
+    clock[0] += ANIM_TOTAL_MS
+    assert ui.try_move(d)
+    clock[0] += ANIM_TOTAL_MS  # animation done -> overlay shows
+    ui._game.board[:] = np.array([[2, 4, 2, 4], [4, 2, 4, 2],
+                                  [2, 4, 2, 4], [4, 2, 4, 2]], dtype=np.int32)
+    assert ui.show_game_over()
+    ui._mouse = button_center(ui._overlay_buttons(ui._layout())[0])  # Undo
+    ui._handle_click()
+    assert len(ui._undo_stack) == 0  # the overlay's Undo fired
+
+
+def test_help_strip_stays_on_screen(tmp_path):
+    """The help band lives fully inside the window (no display => 640x760)."""
+    ui, _ = make_ui(tmp_path, agent=FakeAgent())
+    lay = ui._layout()
+    x, y, w, h = lay.help_rect
+    assert x >= 0 and y >= 0
+    assert x + w <= lay.w and y + h <= lay.h
+    assert lay.board[1] + lay.board[3] <= y  # board sits above the band
+
+
+def test_help_variants_fit_help_rect(tmp_path):
+    """Every bottom-strip string wraps into <= 2 lines inside the band.
+
+    Regression: long key lists used to render as one centred line wider
+    than the window, running off-screen at the default 640x760 size.
+    """
+    ensure_fonts()
+    ui, _ = make_ui(tmp_path, agent=FakeAgent())
+    lay = ui._layout()
+    w, h = lay.help_rect[2], lay.help_rect[3]
+    base_fs = max(12, int(lay.cell * 0.30))
+    other, _ = make_ui(tmp_path)  # no-agent variant
+    for text in (ui._help_text(), other._help_text(),
+                 "watch AI · 60 moves/s · Space/P pause · . step · -/= speed · T stop"):
+        font, lines = ui._fit_help_lines(text, lay, base_fs)
+        assert 1 <= len(lines) <= 2
+        assert all(font.size(ln)[0] <= w for ln in lines)
+        assert len(lines) * font.get_height() <= h
+
+
+def test_wrap_lines_keeps_units_intact(tmp_path):
+    """Wrapping never splits a 'key action' unit across lines."""
+    ensure_fonts()
+    ui, _ = make_ui(tmp_path)
+    font = ui._font(14)
+    lines = ui._wrap_lines(
+        "Arrows / WASD move · U undo · N new game · Esc quit", font, 300)
+    assert len(lines) <= 2
+    assert all(font.size(ln)[0] <= 300 for ln in lines)
+    assert any("N new game" in ln for ln in lines)
+
+
+def test_hint_line_fits_at_minimum_font(tmp_path):
+    """A 4-option hint at the shrink floor fits the default strip.
+
+    Pins the guarantee _draw_hint's shrink loop relies on: the loop can
+    always succeed before running out of font sizes.
+    """
+    ensure_fonts()
+    ui, _ = make_ui(tmp_path, agent=FakeAgent())
+    lay = ui._layout()
+    bold = ui._font(10, bold=True)  # bold is the widest variant
+    segs = ["Hint: "] + [f"{n} 1234567.89 ●"
+                         for n in ("UP", "DOWN", "LEFT", "RIGHT")]
+    total = sum(bold.size(s)[0] for s in segs) + max(8, lay.gap) * 3
+    assert total <= lay.help_rect[2]

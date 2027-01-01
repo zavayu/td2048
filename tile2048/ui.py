@@ -440,7 +440,7 @@ class GameUI:
             if self._hit(button, layout):
                 self._press(button)
                 return
-        for button in self._main_buttons(layout):
+        for button in layout.buttons:
             if self._hit(button, layout):
                 self._press(button)
                 return
@@ -492,19 +492,20 @@ class GameUI:
 
         The board is the fundamental unit: gaps are ~14% of a cell (the
         original uses 15 px on ~106 px tiles), the header ~0.9 cells, the
-        button row ~0.55 cells.  Solving ``2*pad + 6.8*cell <= h`` and
-        ``4.7*cell + 2*pad <= w`` for the cell size keeps everything
-        proportional at any window shape.
+        button row ~0.55 cells, the help band two ~0.42-cell lines (long
+        key lists wrap instead of running off the window).  Solving
+        ``2*pad + 7.4*cell <= h`` and ``4.7*cell + 2*pad <= w`` for the
+        cell size keeps everything proportional at any window shape.
         """
         surface = pygame.display.get_surface()
         w, h = surface.get_size() if surface is not None else (640, 760)
         pad = max(10, min(w, h) // 40)
-        # 4.7 cells across incl. gaps; ~6.8 cells of vertical budget
-        cell = max(16, min(int((w - 2 * pad) / 4.7), int((h - 2 * pad) / 6.8)))
+        # 4.7 cells across incl. gaps; ~7.4 cells of vertical budget
+        cell = max(16, min(int((w - 2 * pad) / 4.7), int((h - 2 * pad) / 7.4)))
         gap = max(3, round(cell * 0.14))
         header_h = max(28, round(cell * 0.9))
         buttons_h = max(24, round(cell * 0.55))
-        help_h = max(13, round(cell * 0.42))
+        help_h = 2 * max(13, round(cell * 0.42))
         board_size = 4 * cell + 5 * gap
         total_h = header_h + 2 * gap + board_size + buttons_h + help_h
         y0 = max(pad, (h - total_h) // 2)
@@ -514,8 +515,10 @@ class GameUI:
             w=w, h=h, cell=cell, gap=gap,
             board=(x0, y0 + header_h + gap, board_size, board_size),
             title=(x0, y0, board_size, header_h),
-            help_rect=(x0, y0 + header_h + gap + board_size + buttons_h + 4,
-                       board_size, help_h),
+            # The help strip spans the full window width (not just the
+            # board's): it is centred text and needs room to wrap.
+            help_rect=(pad, y0 + header_h + gap + board_size + buttons_h + 4,
+                       w - 2 * pad, help_h),
         )
 
         # Score / best boxes, right-aligned in the header (original layout).
@@ -710,56 +713,113 @@ class GameUI:
             label = self._font(int(h * 0.42), bold=True).render(button.label, True, BRIGHT_TEXT)
             screen.blit(label, label.get_rect(center=rect.center))
 
-    def _draw_help(self, screen, layout: "GameUI.Layout") -> None:
-        """Bottom strip: hint line > watch status > default help text."""
-        fs = max(12, int(layout.cell * 0.30))
-        cx = layout.help_rect[0] + layout.help_rect[2] // 2
-        cy = layout.help_rect[1] + layout.help_rect[3] // 2
-        if self._hint is not None:
-            self._draw_hint(screen, layout, fs)
-            return
+    def _help_text(self) -> str:
+        """The bottom-strip text for the current state (watch or idle)."""
         if self._watch:
             state = ("paused" if self._watch_paused
-                     else f"watch AI · {self._watch_speed} moves/s")
-            text = self._font(fs).render(
-                f"{state} · Space/P pause · . step · -/= speed · T stop",
-                True, TEXT_COLOR)
-            screen.blit(text, text.get_rect(center=(cx, cy)))
-            return
+                     else f"{self._watch_speed} moves/s")
+            return f"watch AI · {state} · Space/P pause · . step · -/= speed · T stop"
         if self._agent is not None:
-            text = self._font(fs).render(
-                "Arrows / WASD move · U undo · H hint · N new · T watch AI · Esc quit",
-                True, TEXT_COLOR)
-        else:
-            text = self._font(fs).render(
-                "Arrows / WASD move · U undo · N new game · Esc quit", True, TEXT_COLOR)
-        screen.blit(text, text.get_rect(center=(cx, cy)))
+            return "Arrows / WASD move · U undo · H hint · N new · T watch AI · Esc quit"
+        return "Arrows / WASD move · U undo · N new game · Esc quit"
+
+    @staticmethod
+    def _wrap_lines(text: str, font: pygame.font.Font, max_w: int) -> List[str]:
+        """Greedy wrap of `` · ``-separated units into lines of <= *max_w* px.
+
+        The units are the "key action" pairs, so they stay intact — a line
+        never splits "N new" in half.  A unit wider than the strip is kept
+        on its own line anyway (it simply overflows; only reachable on
+        absurdly small windows).
+        """
+        sep = " · "
+        lines: List[str] = []
+        current = ""
+        for unit in text.split(sep):
+            candidate = f"{current}{sep}{unit}" if current else unit
+            if not current or font.size(candidate)[0] <= max_w:
+                current = candidate
+            else:
+                lines.append(current)
+                current = unit
+        if current:
+            lines.append(current)
+        return lines
+
+    def _fit_help_lines(self, text: str, layout: "GameUI.Layout",
+                        base_fs: int) -> Tuple[pygame.font.Font, List[str]]:
+        """Largest font (base_fs..10) whose wrapped lines fit the help strip.
+
+        Returns the font and the (<= 2) wrapped lines; on absurdly small
+        windows where even 10 px overflows, the best effort at the floor
+        is returned rather than nothing.
+        """
+        w, h = layout.help_rect[2], layout.help_rect[3]
+        for fs in range(base_fs, 9, -1):
+            font = self._font(fs)
+            lines = self._wrap_lines(text, font, w)
+            if len(lines) <= 2 and len(lines) * font.get_height() <= h:
+                return font, lines
+        return font, lines
+
+    def _draw_help(self, screen, layout: "GameUI.Layout") -> None:
+        """Bottom strip: hint line > watch status > default help text.
+
+        The key lists are long, so the text is wrapped into (at most) two
+        centred lines and the font is shrunk until every line fits the
+        strip's width *and* height — nothing runs off the window at any
+        size (the strip is two lines tall and spans the full width).
+        """
+        base_fs = max(12, int(layout.cell * 0.30))
+        if self._hint is not None:
+            self._draw_hint(screen, layout, base_fs)
+            return
+        font, lines = self._fit_help_lines(self._help_text(), layout, base_fs)
+        x, y, w, h = layout.help_rect
+        gap = max(2, layout.gap // 2)
+        block = len(lines) * font.get_height() + gap * (len(lines) - 1)
+        cy = y + (h - block) // 2
+        for line in lines:
+            surf = font.render(line, True, TEXT_COLOR)
+            screen.blit(surf, surf.get_rect(
+                center=(x + w // 2, cy + font.get_height() // 2)))
+            cy += font.get_height() + gap
 
     def _draw_hint(self, screen, layout: "GameUI.Layout", fs: int) -> None:
         """One centred line: every legal move with its value, best in bold.
 
         Highest value first, using the agent's own ordering (values come
         pre-sorted or not — we highlight ``argmax``, ties go to the first).
+        The font shrinks toward a 10 px floor until the whole line fits
+        the strip's width (agent values stay board-scale, so the floor
+        is never reached in practice).
         """
         dirs, vals = self._hint
         if len(dirs) == 0:
             self._hint = None
             return
-        norm = self._font(fs)
-        bold = self._font(fs, bold=True)
         best = int(np.argmax(vals))
-        segs = [("Hint: ", norm, TEXT_COLOR)]
-        for i, d in enumerate(dirs):
-            star = " ★" if i == best else ""
-            segs.append((f"{Direction(int(d)).name} {float(vals[i]):.2f}{star}",
-                         bold if i == best else norm,
-                         SUPER_COLOR if i == best else TEXT_COLOR))
-        # Centre the whole line: measure, then blit segment by segment.
-        widths = [font.size(text)[0] for text, font, _ in segs]
-        step = max(8, layout.gap)
-        total = sum(widths) + step * (len(segs) - 1)
+        # Shrink the font until the centred line fits; step keeps the
+        # segments visually separated.
+        for f in range(fs, 9, -1):
+            norm, bold = self._font(f), self._font(f, bold=True)
+            segs = [("Hint: ", norm, TEXT_COLOR)]
+            for i, d in enumerate(dirs):
+                # Marker for the best move: U+25CF renders in every font
+                # the chain can resolve to (the fancier U+2605 is tofu
+                # in the pygame fallback font on some systems).
+                star = " ●" if i == best else ""
+                segs.append((f"{Direction(int(d)).name} {float(vals[i]):.2f}{star}",
+                             bold if i == best else norm,
+                             SUPER_COLOR if i == best else TEXT_COLOR))
+            step = max(8, layout.gap)
+            widths = [font.size(text)[0] for text, font, _ in segs]
+            total = sum(widths) + step * (len(segs) - 1)
+            if total <= layout.help_rect[2]:
+                break
+        # Centre the whole line: measured widths, blit segment by segment.
         x = layout.help_rect[0] + (layout.help_rect[2] - total) // 2
-        y = layout.help_rect[1] + (layout.help_rect[3]) // 2
+        y = layout.help_rect[1] + layout.help_rect[3] // 2
         for (text, font, color), w in zip(segs, widths):
             screen.blit(font.render(text, True, color), (x, y - font.get_height() // 2 + 2))
             x += w + step

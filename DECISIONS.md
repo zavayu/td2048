@@ -302,3 +302,34 @@ Decision — config only; kernel, seeds, and eval blocks untouched:
   reach rate read 0.0% while avg score looked healthy (a max tile of 148,148
   with zero 512/2048 tiles is not plausible — the tell).  Fixed with the
   same `1 << code` mapping `play_games` uses internally.
+
+## UI polish (post-Phase 4) — player-perspective fixes
+
+- **Click handler bug**: `_handle_click` iterated `self._main_buttons(layout)`
+  — a method that never existed (buttons live on the `Layout` object as
+  `layout.buttons`) — so every main-row button click raised `AttributeError`
+  at runtime; the test suite missed it because no test clicked a button.
+  Fixed to iterate `layout.buttons` directly; three regression tests now
+  click Undo / New Game / Hint through the real handler, plus one asserting
+  an overlay button still wins the click test when it sits on the board.
+- **Help strip overflow**: the bottom key-list strip was one centred line
+  inside the board's width, so the long agent variant
+  ("Arrows / WASD move · U undo · H hint · N new · T watch AI · Esc quit")
+  ran off the window at the default 640×760.  The strip now spans the full
+  window width and holds *two* lines (budget divisor 6.8 → 7.4 so `total_h`
+  still fits at every size); text wraps greedily on ` · ` units — a "key
+  action" pair is never split across lines — and the font shrinks (floor
+  10 px) until both width and height fit.  The hint line likewise shrinks
+  toward the same floor instead of assuming a fixed size.  Verified with
+  rendered frames at 640×760, 480×600, 320×400, 420×520 and 1200×300, and
+  pinned by tests on every help-text variant.
+- **Hint marker glyph**: the best-move marker was `★` (U+2605), which the
+  pygame fallback font on this machine renders as a placeholder box (checked
+  bitmap-for-bit against an unassigned code point).  `●` (U+25CF) renders in
+  every font the chain can resolve to and is kept in the same SUPER colour,
+  so the visual emphasis is unchanged.
+- **Test ergonomics**: headless UI tests must call `pygame.font.init()`
+  themselves (`ensure_fonts` helper — normally `_setup()`'s `set_mode` does
+  it, and tests skip that); button hit-testing goes through a
+  `button_center()` helper because `_Button.rect` is a plain tuple, not a
+  `pygame.Rect`.  Suite: 118 passing.
