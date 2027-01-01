@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pygame
 
-from tile2048.engine import Direction
+from tile2048.engine import Direction, apply_move
 from tile2048.ui import ANIM_TOTAL_MS, GameUI
 
 
@@ -66,6 +66,37 @@ def main() -> int:
         assert ui._game.is_game_over()
         ui._draw()
         print("overlays drawn OK")
+
+        # Phase 4: AI mode renders — hint row, watch status, three buttons,
+        # and watch frames that interrupt each other's animations.
+        class DuckAgent:
+            DIRS = (Direction.UP, Direction.RIGHT, Direction.DOWN, Direction.LEFT)
+
+            def act(self, board):
+                for d in self.DIRS:
+                    if apply_move(board, d)[2]:
+                        return d
+                raise SystemExit("no legal move")
+
+            def option_values(self, board):
+                dirs = [d for d in self.DIRS if apply_move(board, d)[2]]
+                return (np.array(dirs, dtype=np.int64),
+                        np.arange(len(dirs), dtype=float) + 0.5)
+
+        ai = GameUI(seed=8, best_path=os.path.join(tmp, "ai_best.json"),
+                    agent=DuckAgent())
+        ai._now = lambda: clock[0]
+        ai._setup((640, 760))
+        ai.show_hint()
+        ai._draw()                       # hint row with highlighted best
+        ai._hint = None
+        ai.toggle_watch()
+        ai._draw()                       # watch status row
+        for _ in range(8):
+            clock[0] += 125
+            assert ai.ai_step(), "watch step failed"
+            ai._draw()                   # frames mid-animation (interrupted)
+        print("watch AI + hint rendered OK")
 
         pygame.quit()
     print("UI smoke test OK")

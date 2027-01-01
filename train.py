@@ -8,6 +8,7 @@ Usage
     python train.py --games 20000    # quick run (total game budget)
     python train.py --resume         # continue from results/checkpoints
     python train.py --no-traces      # TD(0)-only experiment
+    python train.py --td0-onpolicy   # stage 2 TD(0), on-policy, no traces
 
 The run is two TD stages (see DECISIONS.md):
 
@@ -18,9 +19,12 @@ The run is two TD stages (see DECISIONS.md):
    same kernel the evaluator uses, so the data distribution follows the
    improving policy.  The earlier greedy-data variant was *measured* to
    degrade the stage-1 policy (off-policy TD(lambda) on narrow greedy data
-   pulls V toward greedy's value) — see DECISIONS.md.  No hand-coded
-   strategy ever enters the value function; the only non-learned data
-   generator is stage 1's uniform random.
+   pulls V toward greedy's value) — see DECISIONS.md.  ``--td0-onpolicy``
+   swaps stage 2 to **TD(0)** (no traces), the configuration the n-tuple
+   literature uses after TD(lambda) was *measured* to slide V downward on
+   this architecture at both step sizes (DECISIONS.md, run-1/run-2 notes).
+   No hand-coded strategy ever enters the value function; the only
+   non-learned data generator is stage 1's uniform random.
 
 Everything is deterministic and resumable:
 
@@ -136,10 +140,17 @@ def main() -> None:
     ap.add_argument("--alpha", type=float, default=ALPHA)
     ap.add_argument("--no-traces", action="store_true",
                     help="run TD(0) for the whole budget (experiment)")
+    ap.add_argument("--td0-onpolicy", action="store_true",
+                    help="stage 2 learns with TD(0) (no traces) on "
+                         "on-policy data (see DECISIONS.md run-3 note)")
     ap.add_argument("--resume", action="store_true",
                     help="continue from results/checkpoints/train.npz")
     ap.add_argument("--model-out", default=MODEL_OUT)
     args = ap.parse_args()
+    if args.no_traces and args.td0_onpolicy:
+        raise SystemExit("--no-traces and --td0-onpolicy are mutually "
+                         "exclusive: the former is stage-1-only TD(0), the "
+                         "latter keeps stage 2 (TD(0), on-policy)")
 
     os.makedirs(CKPT_DIR, exist_ok=True)
     os.makedirs(os.path.dirname(CURVE_CSV), exist_ok=True)
@@ -186,7 +197,11 @@ def main() -> None:
         s1, s2 = total, 0
 
     # (stage id, games, mode, behaviour policy; 0=random 1=greedy 2=n-tuple)
-    stages = [(1, s1, 0, 0), (2, s2, 1, 2)]   # stage 2 is on-policy
+    s2_mode = 0 if args.td0_onpolicy else 1
+    stages = [(1, s1, 0, 0), (2, s2, s2_mode, 2)]   # stage 2 is on-policy
+    print(f"config: total {total} games | stage1 {s1} (TD(0) random) | "
+          f"stage2 {s2} ({'TD(0)' if s2_mode == 0 else 'TD(lambda)'} "
+          f"on-policy) | alpha {args.alpha} gamma {GAMMA}", flush=True)
     # on resume: skip stages already completed (checkpoint's stage onward)
     stages = [t for t in stages if t[0] >= stage]
     curve_file = open(CURVE_CSV, "a")
@@ -205,6 +220,13 @@ def main() -> None:
             stage = st
             done_in_stage = 0
             batch_idx = 0
+        if st_mode == 1 and traces is None:
+            # resuming a TD(0) checkpoint into a TD(lambda) stage: trace
+            # state was never persisted, so restart traces from empty.
+            # Weights, global step and the batch cursor carry over exactly.
+            traces = np.zeros((A.N_TUPLES, A.TABLE_SIZE), np.float32)
+            stamps = np.full((A.N_TUPLES, A.TABLE_SIZE), np.int64(-1),
+                             dtype=np.int64)
         remaining = budget - done_in_stage
         while remaining > 0:
             n = int(min(BATCH, remaining))
@@ -273,7 +295,9 @@ def main() -> None:
         "games_per_sec_overall": round(games_this_run /
                                        max(time.perf_counter() - t_start, 1e-9), 1),
         "alpha": args.alpha, "gamma": GAMMA, "lambda": LAMBDA,
-        "traces_used": not args.no_traces and s2 > 0,
+        "stage2_mode": s2_mode,
+        "traces_used": ((not args.no_traces) and s2 > 0
+                        and not args.td0_onpolicy),
         "eval_games": EVAL_GAMES,
         "eval_seed_base": EVAL_BASE,
         **final,

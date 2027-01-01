@@ -12,8 +12,7 @@ Every agent is evaluated on the *same* fixed game seeds (a splitmix64
 seed block; game *g* has state ``base + 7919*g``), so the comparison is
 paired and fully reproducible.  Expectimax is much slower per move, so it
 gets a smaller game budget *by default* — the exact count is reported in
-the output and JSON (and the number of board states visited per game is
-stated too, per the spec).
+the output and JSON (and the total moves played are reported too).
 
 Agents
 ------
@@ -102,10 +101,12 @@ def _run_expectimax(n_games: int, base: int, weights: np.ndarray,
     scores, steps, mc = A._expectimax_batch(weights, src, seeds, n_games,
                                             np.int64(depth))
     dt = time.perf_counter() - t0
-    out = _stats(scores, mc, steps, dt)
+    # _stats expects *tile values*; the batch kernel reports log2 codes,
+    # so convert here (same 1 << code mapping play_games uses internally).
+    out = _stats(scores, (1 << mc.astype(np.int64)), steps, dt)
     out["seed_base"] = base
     out["max_depth"] = depth
-    out["states_visited"] = int(steps.sum())     # board states entered
+    out["moves_played"] = int(steps.sum())       # total moves across games
     return out
 
 

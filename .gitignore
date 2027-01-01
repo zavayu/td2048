@@ -10,3 +10,4 @@ results/
 *.tmp
 tile2048_best.json
 *.pylintrc.tmp
+train_run*.log

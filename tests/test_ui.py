@@ -13,13 +13,13 @@ os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 import numpy as np
 import pytest
 
-from tile2048.engine import Direction, apply_move
+from tile2048.engine import Direction, DIRECTIONS, apply_move
 from tile2048.ui import GameUI, plan_move, load_best, save_best, tile_style, ANIM_TOTAL_MS
 
 
-def make_ui(tmp_path, seed=0):
+def make_ui(tmp_path, seed=0, agent=None):
     """A GameUI with a fake clock (list of one int, in ms)."""
-    ui = GameUI(seed=seed, best_path=str(tmp_path / "best.json"))
+    ui = GameUI(seed=seed, best_path=str(tmp_path / "best.json"), agent=agent)
     clock = [0]
     ui._now = lambda: clock[0]
     return ui, clock
@@ -227,3 +227,133 @@ def test_palette_covers_all_tiles():
         bg, fg = tile_style(v)
         assert len(bg) == 3 and len(fg) == 3
     assert tile_style(4096)[0] == tile_style(8192)[0]  # super tiles share a color
+
+
+# ------------------------------------------------------------- phase 4: AI
+
+class FakeAgent:
+    """Duck-typed stand-in for a real agent (UI must not import agents.py).
+
+    Plays the first legal move and reports fixed decreasing values so the
+    hint renderer always has a unique best option.
+    """
+
+    def act(self, board):
+        for d in DIRECTIONS:
+            if apply_move(board, d)[2]:
+                return d
+        raise AssertionError("agent consulted on a finished board")
+
+    def option_values(self, board):
+        dirs = [d for d in DIRECTIONS if apply_move(board, d)[2]]
+        return (np.array(dirs, dtype=np.int64),
+                np.array([10.0, 5.0, 3.0, 1.0][:len(dirs)]))
+
+
+def test_hint_button_only_with_agent(tmp_path):
+    ui, _ = make_ui(tmp_path)
+    assert [b.label for b in ui._layout().buttons] == ["Undo", "New Game"]
+    ui2, _ = make_ui(tmp_path, agent=FakeAgent())
+    assert [b.label for b in ui2._layout().buttons] == ["Undo", "Hint", "New Game"]
+    # the row still spans the full board width
+    lay = ui2._layout()
+    x0, _, size, _ = lay.board
+    assert lay.buttons[-1].rect[0] + lay.buttons[-1].rect[2] == x0 + size
+
+
+def test_hint_lifecycle(tmp_path):
+    ui, clock = make_ui(tmp_path, seed=71, agent=FakeAgent())
+    ui.show_hint()
+    assert ui._hint is not None
+    dirs, vals = ui._hint
+    assert len(dirs) == len(vals) >= 1
+    assert ui.try_move(ui._agent.act(ui._game.board))  # a move clears the hint
+    assert ui._hint is None
+    ui.show_hint()
+    assert ui._hint is not None
+    assert ui.undo()  # undoing makes the hint stale too
+    assert ui._hint is None
+
+
+def test_watch_step_is_speed_gated(tmp_path):
+    ui, clock = make_ui(tmp_path, seed=73, agent=FakeAgent())
+    assert ui.toggle_watch()
+    board0 = ui._game.board.copy()
+    assert ui.ai_step()  # due immediately at t = 0
+    assert not np.array_equal(ui._game.board, board0)
+    assert ui.ai_step() is False  # 8 moves/s -> next move due 125 ms later
+    clock[0] += 125
+    assert ui.ai_step()
+    assert len(ui._undo_stack) == 2
+
+
+def test_watch_pause_and_manual_step(tmp_path):
+    ui, clock = make_ui(tmp_path, seed=74, agent=FakeAgent())
+    ui.toggle_watch()
+    assert ui.toggle_pause()
+    assert ui.ai_step() is False  # paused: the loop must not move
+    assert ui.step_watch()  # but "." still steps once while paused
+    assert not ui.toggle_pause()
+    clock[0] += 125
+    assert ui.ai_step()
+
+
+def test_watch_autostops_on_game_over(tmp_path):
+    ui, clock = make_ui(tmp_path, seed=75, agent=FakeAgent())
+    ui._game.board[:] = np.array([[2, 4, 2, 4], [4, 2, 4, 2],
+                                  [2, 4, 2, 4], [4, 2, 4, 2]], dtype=np.int32)
+    ui.toggle_watch()
+    assert ui.ai_step() is False
+    assert ui._watch is False  # stopped by itself, no agent call was made
+
+
+def test_watch_deterministic_replay(tmp_path):
+    """Same seed + same agent => the watched game is identical."""
+
+    def play_one():
+        ui, clock = make_ui(tmp_path, seed=76, agent=FakeAgent())
+        ui.toggle_watch()
+        for _ in range(20):
+            clock[0] += 1000
+            ui.ai_step()
+        return ui._game
+
+    a, b = play_one(), play_one()
+    np.testing.assert_array_equal(a.board, b.board)
+    assert a.score == b.score
+
+
+def test_speed_clamped(tmp_path):
+    ui, _ = make_ui(tmp_path, agent=FakeAgent())
+    assert ui.set_watch_speed(0) == 1
+    assert ui.set_watch_speed(999) == 60
+    assert ui.adjust_speed(-1) == 59
+    assert ui.adjust_speed(100) == 60
+
+
+def test_ai_keys_are_noops_without_agent(tmp_path):
+    ui, _ = make_ui(tmp_path)
+    assert ui.toggle_watch() is False
+    assert ui.show_hint() is None
+    assert ui.ai_step() is False
+    assert ui.step_watch() is False
+
+
+def test_watch_keys_route(tmp_path):
+    import pygame
+    ui, clock = make_ui(tmp_path, seed=77, agent=FakeAgent())
+    ui._handle_key(pygame.K_t)
+    assert ui._watch
+    ui._handle_key(pygame.K_SPACE)
+    assert ui._watch_paused
+    ui._handle_key(pygame.K_p)  # P also toggles pause
+    assert not ui._watch_paused
+    ui._handle_key(pygame.K_MINUS)
+    assert ui._watch_speed == 7
+    ui._handle_key(pygame.K_EQUALS)
+    assert ui._watch_speed == 8
+    board0 = ui._game.board.copy()
+    ui._handle_key(pygame.K_PERIOD)  # one manual step
+    assert not np.array_equal(ui._game.board, board0)
+    ui._handle_key(pygame.K_h)  # hint key
+    assert ui._hint is not None

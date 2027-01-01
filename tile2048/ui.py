@@ -18,6 +18,11 @@ animates and routes input.  Design notes:
   ``#bbada0``, empty cells ``rgba(#eee4da, .35)`` over the board, tile
   colours ``#eee4da … #edc22e`` with super tiles ``#3c3a32``, buttons
   ``#8f7a66``.
+* Phase 4 additions: an optional ``agent`` — any object with
+  ``act(board) -> Direction`` and ``option_values(board) -> (dirs, vals)``
+  (e.g. :class:`tile2048.agents.NTupleAgent`) — powers the Hint feature and
+  Watch AI mode.  The UI stays decoupled from the agents module and only
+  duck-types the agent.
 """
 
 from __future__ import annotations
@@ -183,7 +188,7 @@ class _Button:
 
     rect: Tuple[int, int, int, int]  # x, y, w, h (layout is recomputed)
     label: str
-    action: str  # "undo" | "new" | "keep_going"
+    action: str  # "undo" | "new" | "keep_going" | "hint"
 
 
 # ------------------------------------------------------------- the UI class
@@ -197,9 +202,16 @@ class GameUI:
         Optional RNG seed (``play.py --seed``); ``None`` uses OS entropy.
     best_path:
         JSON file the best score is read from / written to.
+    agent:
+        Optional AI agent — anything with ``act(board) -> Direction`` and
+        ``option_values(board) -> (dirs, vals)``.  When attached, the H key
+        (and Hint button) shows the agent's recommended move with every
+        option's value, and T starts Watch AI mode (the agent plays by
+        itself at an adjustable speed, with pause and step).
     """
 
-    def __init__(self, seed: Optional[int] = None, best_path: str = DEFAULT_BEST_PATH):
+    def __init__(self, seed: Optional[int] = None, best_path: str = DEFAULT_BEST_PATH,
+                 agent: Optional[object] = None):
         self._game = Game(seed=seed)
         self.best_path = best_path
         self.best = load_best(best_path)
@@ -211,6 +223,14 @@ class GameUI:
         self._quit = False
         self._tile_cache: Dict[Tuple[int, int], pygame.Surface] = {}
         self._font_cache: Dict[Tuple[int, bool], pygame.font.Font] = {}
+        # Phase 4: AI integration.  ``agent`` is duck-typed (see module
+        # docstring); watch state is plain scalars so tests can drive it.
+        self._agent = agent
+        self._watch = False
+        self._watch_paused = False
+        self._watch_speed = 8          # AI moves per second (1..60)
+        self._watch_due = 0            # tick when the next AI move may fire
+        self._hint = None              # (dirs, vals) of the last computed hint
 
     # ---------------------------------------------------------------- clock
 
@@ -230,6 +250,7 @@ class GameUI:
         self._undo_stack.clear()
         self._win_dismissed = False
         self._score_pop = None
+        self._hint = None
         self._game.reset(seed)
 
     def undo(self) -> bool:
@@ -238,6 +259,7 @@ class GameUI:
             return False
         self._anim = None
         self._score_pop = None
+        self._hint = None  # values were computed for the newer board
         self._game.restore(self._undo_stack.pop())
         if not self._game.won:
             self._win_dismissed = False  # winning again should re-show the banner
@@ -255,6 +277,15 @@ class GameUI:
         """
         if not self.anim_done():
             return False
+        return self._apply_move(direction)
+
+    def _apply_move(self, direction: Direction) -> bool:
+        """Apply *direction* without the animation gate (Watch AI path).
+
+        Watch AI may interrupt a running animation so the requested speed
+        is honoured; the new animation simply restarts from the current
+        board, which keeps rendering consistent.
+        """
         snap = self._game.snapshot()  # state *before* the move (undo target)
         result = self._game.move(direction)
         if not result.changed:
@@ -272,7 +303,71 @@ class GameUI:
         if self._game.score > self.best:
             self.best = self._game.score
             save_best(self.best_path, self.best)
+        self._hint = None  # any hint for the old board is now stale
         return True
+
+    # ------------------------------------------------------------ AI helpers
+
+    def show_hint(self) -> Optional[Tuple]:
+        """Store the agent's option values for the current board (H key).
+
+        The renderer shows every legal move with its value and highlights
+        the best one; the hint is cleared by the next move.  Returns
+        ``(dirs, vals)`` or None when no agent is attached / game is over.
+        """
+        if self._agent is None or self._game.is_game_over():
+            self._hint = None
+            return None
+        self._hint = self._agent.option_values(self._game.board)
+        return self._hint
+
+    def toggle_watch(self) -> bool:
+        """T key: start / stop Watch AI.  False when no agent is attached."""
+        if self._agent is None:
+            return False
+        self._watch = not self._watch
+        if self._watch:
+            self._watch_paused = False
+            self._watch_due = self._now()  # first move fires immediately
+        return self._watch
+
+    def toggle_pause(self) -> bool:
+        """Space / P keys: pause / resume Watch AI."""
+        self._watch_paused = not self._watch_paused
+        return self._watch_paused
+
+    def set_watch_speed(self, value: int) -> int:
+        """Set the Watch AI speed in moves per second, clamped to 1..60."""
+        self._watch_speed = max(1, min(60, int(value)))
+        return self._watch_speed
+
+    def adjust_speed(self, delta: int) -> int:
+        """- / = keys: change Watch AI speed by *delta* moves per second."""
+        return self.set_watch_speed(self._watch_speed + delta)
+
+    def step_watch(self) -> bool:
+        """Play a single AI move (. key); works even while paused."""
+        if self._agent is None or self._game.is_game_over():
+            return False
+        direction = self._agent.act(self._game.board)
+        applied = self._apply_move(direction)
+        self._watch_due = self._now() + max(1, int(1000 / self._watch_speed))
+        return applied
+
+    def ai_step(self) -> bool:
+        """One Watch-AI tick, called every frame by :meth:`run`.
+
+        Applies the agent's move when one is due (speed-gated by the
+        clock).  Watch mode stops by itself when the game ends.
+        """
+        if self._agent is None or not self._watch or self._watch_paused:
+            return False
+        if self._game.is_game_over():
+            self._watch = False  # auto-stop: nothing left to play
+            return False
+        if self._now() < self._watch_due:
+            return False
+        return self.step_watch()
 
     def show_win_overlay(self) -> bool:
         """Whether the "You win!" banner should be drawn right now."""
@@ -299,6 +394,7 @@ class GameUI:
         while not self._quit:
             for event in pygame.event.get():
                 self._handle_event(event)
+            self.ai_step()  # Watch AI: no-op unless watching (Phase 4)
             self._draw()
             clock.tick(60)
         save_best(self.best_path, self.best)  # belt-and-braces
@@ -326,6 +422,16 @@ class GameUI:
             self.undo()
         elif key == pygame.K_n:
             self.new_game()
+        elif key == pygame.K_h:
+            self.show_hint()
+        elif key == pygame.K_t:
+            self.toggle_watch()
+        elif key in (pygame.K_SPACE, pygame.K_p):
+            self.toggle_pause()
+        elif key == pygame.K_PERIOD:
+            self.step_watch()
+        elif key in (pygame.K_MINUS, pygame.K_EQUALS):
+            self.adjust_speed(-1 if key == pygame.K_MINUS else 1)
 
     def _handle_click(self) -> None:
         layout = self._layout()
@@ -350,6 +456,8 @@ class GameUI:
             self.new_game()
         elif button.action == "keep_going":
             self.keep_going()
+        elif button.action == "hint":
+            self.show_hint()
 
     # ---------------------------------------------------------------- layout
 
@@ -418,12 +526,18 @@ class GameUI:
         lay.score_box = (lay.best_box[0] - box_w - gap, by, box_w, box_h)
 
         bx, byy = x0, lay.board[1] + board_size + gap
-        undo_w = (board_size - gap) // 2
-        lay.buttons = [
-            _Button((bx, byy, undo_w, buttons_h), "Undo", "undo"),
-            _Button((bx + undo_w + gap, byy, board_size - undo_w - gap, buttons_h),
-                    "New Game", "new"),
-        ]
+        # "Hint" only exists when an agent is attached; the row always
+        # spans the board width (the last button absorbs the rounding).
+        specs = (("Undo", "undo"), ("Hint", "hint"), ("New Game", "new")) \
+            if self._agent is not None else (("Undo", "undo"), ("New Game", "new"))
+        k = len(specs)
+        unit = (board_size - (k - 1) * gap) // k
+        lay.buttons = []
+        x = bx
+        for i, (label, action) in enumerate(specs):
+            w = unit if i < k - 1 else board_size - (x - bx)
+            lay.buttons.append(_Button((x, byy, w, buttons_h), label, action))
+            x += unit + gap
         return lay
 
     def _overlay_buttons(self, layout: "GameUI.Layout") -> List[_Button]:
@@ -597,11 +711,58 @@ class GameUI:
             screen.blit(label, label.get_rect(center=rect.center))
 
     def _draw_help(self, screen, layout: "GameUI.Layout") -> None:
-        text = self._font(max(12, int(layout.cell * 0.30))).render(
-            "Arrows / WASD move · U undo · N new game · Esc quit", True, TEXT_COLOR
-        )
-        screen.blit(text, text.get_rect(center=(layout.help_rect[0] + layout.help_rect[2] // 2,
-                                                layout.help_rect[1] + layout.help_rect[3] // 2)))
+        """Bottom strip: hint line > watch status > default help text."""
+        fs = max(12, int(layout.cell * 0.30))
+        cx = layout.help_rect[0] + layout.help_rect[2] // 2
+        cy = layout.help_rect[1] + layout.help_rect[3] // 2
+        if self._hint is not None:
+            self._draw_hint(screen, layout, fs)
+            return
+        if self._watch:
+            state = ("paused" if self._watch_paused
+                     else f"watch AI · {self._watch_speed} moves/s")
+            text = self._font(fs).render(
+                f"{state} · Space/P pause · . step · -/= speed · T stop",
+                True, TEXT_COLOR)
+            screen.blit(text, text.get_rect(center=(cx, cy)))
+            return
+        if self._agent is not None:
+            text = self._font(fs).render(
+                "Arrows / WASD move · U undo · H hint · N new · T watch AI · Esc quit",
+                True, TEXT_COLOR)
+        else:
+            text = self._font(fs).render(
+                "Arrows / WASD move · U undo · N new game · Esc quit", True, TEXT_COLOR)
+        screen.blit(text, text.get_rect(center=(cx, cy)))
+
+    def _draw_hint(self, screen, layout: "GameUI.Layout", fs: int) -> None:
+        """One centred line: every legal move with its value, best in bold.
+
+        Highest value first, using the agent's own ordering (values come
+        pre-sorted or not — we highlight ``argmax``, ties go to the first).
+        """
+        dirs, vals = self._hint
+        if len(dirs) == 0:
+            self._hint = None
+            return
+        norm = self._font(fs)
+        bold = self._font(fs, bold=True)
+        best = int(np.argmax(vals))
+        segs = [("Hint: ", norm, TEXT_COLOR)]
+        for i, d in enumerate(dirs):
+            star = " ★" if i == best else ""
+            segs.append((f"{Direction(int(d)).name} {float(vals[i]):.2f}{star}",
+                         bold if i == best else norm,
+                         SUPER_COLOR if i == best else TEXT_COLOR))
+        # Centre the whole line: measure, then blit segment by segment.
+        widths = [font.size(text)[0] for text, font, _ in segs]
+        step = max(8, layout.gap)
+        total = sum(widths) + step * (len(segs) - 1)
+        x = layout.help_rect[0] + (layout.help_rect[2] - total) // 2
+        y = layout.help_rect[1] + (layout.help_rect[3]) // 2
+        for (text, font, color), w in zip(segs, widths):
+            screen.blit(font.render(text, True, color), (x, y - font.get_height() // 2 + 2))
+            x += w + step
 
     def _draw_overlays(self, screen, layout: "GameUI.Layout") -> None:
         bx, by, bsize, _ = layout.board

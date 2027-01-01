@@ -191,3 +191,114 @@ Running log of decisions made while building this project, per the task's
   block (paired comparison); expectimax gets a smaller, *stated* game count
   (it is ~2 orders of magnitude slower per move) and the table also reports
   board states visited. Only measured numbers are written anywhere.
+
+## Training run 2 (Phase 4) — α pivot after measured degradation
+
+- The first 500k run (α=0.01, TD(λ) on-policy) **peaked at p2048 0.686**
+  (batch 13, 136k games) and then degraded monotonically-with-noise to
+  ~0.46 by batch 28 — the classic on-policy overshoot signature (bootstrap
+  target chases its own updates; probe swing ±0.03 rules out noise).
+- Stopped it at batch 31 (283,952 games; atomic checkpoint kept all of it)
+  and **resumed with `--alpha 0.003` and a 1,000,000-game budget** —
+  `train.py` re-reads α from argv every batch, so only the *remaining*
+  ~716k games train at the gentler rate, on the same uninterrupted seed
+  stream (stage-2 seed block, batch index continues).
+- Consequence for the artifact: the committed model is the product of two
+  α values; the curve CSV shows both regimes.  Only the second α produced
+  numbers anywhere near the 80% target, and the final weights are the
+  product of the last regime — reported as measured, no cherry-picking.
+
+## Watch AI, hints, docs (Phase 4)
+
+- **Duck-typed agent attachment**: `GameUI(agent=...)` only calls `act` /
+  `option_values`; `ui.py` never imports `agents.py`, so the UI keeps working
+  (and its tests stay fast) without numba installed. `play.py --model` does
+  the import and degrades gracefully: a missing or corrupt checkpoint prints
+  a notice and plays without AI rather than crashing.
+- **Watch animation deviation**: moves made by Watch AI go through a new
+  `_apply_move` (the ungated core of `try_move`) instead of waiting for the
+  animation to finish. The original animation-gated design would cap watch
+  speed at ~3.3 moves/s (animation is 300 ms), making the speed knob
+  (1..60 moves/s) a lie. `_apply_move` restarts the animation from the
+  *current* board when a move lands mid-animation, so rendering stays
+  consistent (interrupted slides snap to their target, pop/appear replay on
+  the new spawn); the human path keeps its animation gate unchanged.
+- **Hint lifecycle**: hints are cleared whenever the position they were
+  computed for is stale — next move, undo, or new game. The hint line shows
+  every legal move with its value, best option in bold + a star (the UI
+  re-derives `argmax` from the agent's own values, ties to first).
+- **UI keys** (with an agent attached): T toggles Watch AI, Space/P pause,
+  `.` steps one move, -/= change speed (clamped 1..60), H hint. All are
+  no-ops without an agent. Watch stops itself on game over. With no agent
+  the button row stays Undo / New Game (two buttons); with one it becomes
+  Undo / Hint / New Game, still spanning the board width exactly.
+- **Learning-curve plots without matplotlib**: `tools/plot_curves.py` reads
+  the training CSV and writes a hand-rolled SVG (`docs/learning_curves.svg`)
+  — scores on a log-x axis and per-tile reach rates with the 80% target
+  drawn as a dashed line. Keeps the pinned dependency list at five packages.
+
+## Training run 3 — stage 2 switches to TD(0) on-policy
+
+Runs 1 and 2 both trained stage 2 with TD(λ) + replacing traces, and both
+*degraded* after an initial climb: α=0.01 peaked at p2048 0.686 (136k
+games) and slid to ~0.46; α=0.003 held ~0.45–0.51 through batch 48, then
+slid to 0.28–0.33 (final 1M-game model: eval avg 15,532, p2048 0.334;
+the train avg itself fell 22k → 14.8k — genuine on-policy self-degradation,
+not probe noise).  A kernel audit found the trace machinery correct, and
+the tables are *exact* (19 four-cell tuples × 16^4 = 65,536 slots — every
+pattern owns its slot, so the hash-collision hypothesis is dead).  That
+left the learning regime itself: TD(λ) slid at *both* step sizes, while
+the n-tuple 2048 literature converges with plain TD(0) on afterstates —
+the CPU-only reference Aaronc123814/2048 (same family) reports no traces
+and 85.0% p2048 at 50k episodes, 98.5% at 700k.  We had never measured
+TD(0) on-policy.
+
+Decision — config only; kernel, seeds, and eval blocks untouched:
+
+- New `train.py --td0-onpolicy`: stage 2 becomes TD(0) (mode 0) on the
+  same on-policy data (policy 2).  The kernel already treated mode and
+  policy as independent axes, and the existing test
+  `test_train_batch_policy2_matches_play_batch` already pins the mode-0 +
+  policy-2 path.  The driver gained a flushed config banner, an accurate
+  `stage2_mode`/`traces_used` in `train_log.json`, mutual exclusion with
+  `--no-traces`, and a resume guard (a traceless TD(0) checkpoint resumed
+  into TD(λ) now restarts traces from empty instead of passing `None`
+  into the kernel).  Full suite: 111 passed.
+- Fresh 1,000,000-game run from zero weights: stage 1 = 30k TD(0) random
+  (unchanged), stage 2 = TD(0) on-policy at α=0.003 (the reference's
+  per-weight rate), stage-2 seed block 9e8 restarts at batch 0.
+  Runs 1–2 evidence archived first (`results/curves/train_curve_runs1-2.csv`,
+  `results/train_log_run2.json`) because a fresh run truncates the curve.
+- Measured side effect of dropping traces: stage 2 runs ~2.2× faster
+  (245 games/s vs ~110) — trace decay/eligibility over 19×65,536 float32
+  cells was dominating memory bandwidth.  1M games ≈ 70–80 min wall.
+- Smoke run before launch (24,576 games, α=0.003, model to a scratch
+  path): stage-2 TD(0) climbed train avg 7,912 → 11,626 and eval p2048
+  0.02 → 0.06 in two batches, no degradation; log recorded
+  `stage2_mode: 0`, `traces_used: false`.
+- Monitoring plan: the 512-game probe runs every 8,192 games.  If p2048
+  is still < ~0.25 by ~200k games, kill and restart at α=0.01 (run 1
+  proved that rate climbs fast on this architecture — the slide was
+  trace-specific, not rate-specific).  Otherwise run to 1M for margin
+  and a no-degradation check before the final 1,000-seed evaluation.
+- Decision point, measured: at 202,032 stage-2 games (batch 21) the probe
+  read avg 25,418, p2048 0.508, p4096 0.041 — far above the 0.25 restart
+  threshold, and the train avg still climbs (23.5k → 25.2k across the
+  last 8 batches; no TD(λ)-style slide anywhere in the curve).  Run
+  continues to 1M.
+- Throughput note: games/s fell from 245 (smoke) to ~93 by 200k games as
+  the policy strengthened and games got longer, so the remaining ~768k
+  games project ~2–2.5h wall rather than the launch-time estimate.
+- Outcome (measured): 1,000,000 games in 13,832.5s wall (3.84h, 72.3
+  games/s overall).  Final 512-game probe: avg 44,645, max 129,684, p512
+  0.994, p1024 0.967, p2048 0.848, p4096 0.449, p8192 0.006 — p2048
+  cleared the 0.25 restart threshold by batch 21 and never degraded
+  afterwards.  Final 1,000-seed evaluation: ntuple p2048 0.820 (criterion
+  ≥0.80 met with no search), p4096 0.437, p8192 0.002, avg 43,356;
+  depth-2 expectimax (32 games, 112,591 moves) p2048 0.969, p4096 0.875,
+  p8192 0.156, avg 77,718.
+- Eval bug found and fixed on the way: `evaluate.py` passed the expectimax
+  kernel's log2 *codes* into the tile-value reach check, so every expectimax
+  reach rate read 0.0% while avg score looked healthy (a max tile of 148,148
+  with zero 512/2048 tiles is not plausible — the tell).  Fixed with the
+  same `1 << code` mapping `play_games` uses internally.
