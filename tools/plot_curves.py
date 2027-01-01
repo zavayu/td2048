@@ -1,7 +1,7 @@
 """Dependency-free learning-curve plotter (Phase 4).
 
 Reads ``results/curves/train_curve.csv`` (written by ``train.py``) and
-emits ``docs/learning_curves.svg`` — two panels:
+emits ``docs/img/learning_curves.svg`` — two panels:
 
 1. **Scores** — training-batch average/max score and the 512-game probe
    average, against games played (log x-axis, shared linear y-axis).
@@ -12,7 +12,7 @@ No matplotlib: the pinned dependency list stays minimal and the output
 is a plain SVG that opens in any browser.  Usage::
 
     python tools/plot_curves.py [--csv results/curves/train_curve.csv]
-                                [--out docs/learning_curves.svg]
+                                [--out docs/img/learning_curves.svg]
 """
 
 from __future__ import annotations
@@ -150,7 +150,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--csv", default=os.path.join("results", "curves",
                                                       "train_curve.csv"))
-    parser.add_argument("--out", default=os.path.join("docs", "learning_curves.svg"))
+    parser.add_argument("--out", default=os.path.join("docs", "img", "learning_curves.svg"))
     args = parser.parse_args(argv)
 
     rows = read_rows(args.csv)
