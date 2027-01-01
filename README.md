@@ -2,195 +2,283 @@
 
 A complete desktop 2048 in Python: the exact rules engine, a faithful pygame
 clone of the original game (palette, animations, undo included), and a
-reinforcement-learning agent — an n-tuple network trained with temporal
-difference (TD(0)) on afterstates — that plays on its own, explains its
-moves, and reaches the 2048 tile in 82% of games without any search.
+reinforcement-learning agent — an **n-tuple network trained with temporal
+difference learning on afterstates** — that plays on its own, explains its
+moves, and reaches the 2048 tile in **82% of games without any search**.
 
 Everything runs on a normal CPU desktop: no GPU, no deep-learning framework.
 Just NumPy + Numba.
 
-```
-tile2048/
-  engine.py    the rules (one source of truth, used by UI and agents alike)
-  ui.py        the pygame window
-  fast.py      Numba-jitted simulator for training/evaluation throughput
-  agents.py    random / greedy baselines, n-tuple network, expectimax
-train.py       one command to train
-evaluate.py    one command to evaluate every agent on shared seeds
-play.py        one command to play
-models/        the trained weights (committed — playable with no retraining)
-tools/         smoke tests, curve plotter, train-vs-play divergence harness
-tests/         111 pytest tests (engine, UI, agents, fast simulator)
-docs/          learning curves (SVG, dependency-free)
-results/       generated: checkpoints, learning curves, eval reports (git-ignored)
-```
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.14-blue" alt="Python 3.14">
+  <img src="https://img.shields.io/badge/tests-118%20passing-brightgreen" alt="118 tests passing">
+  <img src="https://img.shields.io/badge/hardware-CPU%20only-blue" alt="CPU only">
+  <img src="https://img.shields.io/badge/2048%20rate-82.0%25%20(no%20search-orange)" alt="82% reach 2048 without search">
+</p>
 
-## Setup
+## Screenshots
 
-Python 3.11+ (developed and tested on 3.14), Windows or anywhere that runs
-pygame.
+<table>
+  <tr>
+    <td align="center"><img src="docs/img/game_mid.png" width="320" alt="Mid-game board"><br><em>Mid-game, played by the trained agent (110 moves in)</em></td>
+    <td align="center"><img src="docs/img/game_hint.png" width="320" alt="AI hint overlay"><br><em><b>H</b> — the AI's suggested move, every option's value shown</em></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/img/game_watch.png" width="320" alt="Watch AI mode"><br><em><b>T</b> — Watch AI: the agent plays unattended</em></td>
+    <td align="center"><img src="docs/img/game_over.png" width="320" alt="Game over at 4096"><br><em>Game over — the shipped model reached 4096 (score 52,464)</em></td>
+  </tr>
+</table>
 
-```bat
+## Contents
+
+- [Quick start](#quick-start)
+- [Controls](#controls)
+- [How it works](#how-it-works)
+  - [Architecture](#architecture)
+  - [The AI in one picture](#the-ai-in-one-picture)
+- [Results](#results)
+- [Training](#training)
+- [Evaluation](#evaluation)
+- [Project layout](#project-layout)
+- [Tests](#tests)
+- [Documentation](#documentation)
+- [Limitations](#limitations)
+- [References](#references)
+
+## Quick start
+
+Requires Python 3.11+ (built and measured on 3.14.0; `requirements.txt` pins
+that environment).  From a clean checkout:
+
+```bash
 python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\Activate.ps1        # Windows PowerShell
+# source .venv/bin/activate       # macOS / Linux
+python -m pip install -r requirements.txt
+
+python play.py                    # play — hints and Watch AI load automatically
 ```
 
-(`requirements.txt` pins pygame-ce 2.5.9, numpy, numba, pytest — exactly five
-packages. pygame-ce is an API-compatible pygame fork; it imports as `pygame`.)
+The trained model ships in the repo (`models/ntuple_v1.npz`, ~4.8 MB), so
+the AI works with zero training.  A missing or corrupt checkpoint degrades
+gracefully to the plain human game — it never crashes.
 
-Run the test suite to verify the install:
+Other useful invocations:
 
-```bat
-.venv\Scripts\python -m pytest -q
+```bash
+python play.py --watch --speed 20   # start Watch AI immediately, 20 moves/s
+python play.py --seed 7             # reproducible game (same seed => same spawns)
+python train.py                     # quick 200k-game training run
+python evaluate.py                  # benchmark all agents on shared seeds
 ```
 
-## Play
+## Controls
 
-```bat
-.venv\Scripts\python play.py
-```
-
-Controls: **arrow keys** or **WASD** to move, **U**/Backspace to undo,
-**N** for a new game, **Esc** to quit. Slide and pop animations, the score
-float, the win overlay with "Keep going", and the game-over screen all match
-the original game's timings and palette. The best score persists between
-runs (`tile2048_best.json`). The window is resizable.
-
-### With the AI attached
-
-A trained model is committed at `models/ntuple_v1.npz`, so AI features are
-available out of the box (a missing/corrupt model degrades to plain human
-play, with a notice):
-
-```bat
-.venv\Scripts\python play.py --watch           # watch the AI play by itself
-.venv\Scripts\python play.py --watch --speed 20
-.venv\Scripts\python play.py --model models\other.npz
-```
-
-With an agent attached the extra keys appear:
-
-| key | effect |
+| Key | Action |
 |---|---|
-| **T** | start/stop Watch AI (auto-stops on game over) |
-| **Space** / **P** | pause / resume the watching AI |
-| **.** | step one AI move (works while paused) |
-| **−** / **=** | slow down / speed up (1..60 moves per second) |
-| **H** | hint: every legal move with its value, best one highlighted |
+| Arrow keys / `W` `A` `S` `D` | Move |
+| `U` / Backspace | Undo (full state, including RNG — replays identically) |
+| `N` | New game |
+| `Esc` | Quit |
+| `H` | AI hint: every legal move with its value, best one bolded + `●` |
+| `T` | Toggle Watch AI (the agent plays by itself) |
+| `Space` / `P` | Pause Watch AI |
+| `.` | Step Watch AI one move |
+| `-` / `=` | Watch AI speed, 1–60 moves/s |
 
-## Train
+Mouse: **Undo / Hint / New Game** buttons, and **Keep going** on the win
+overlay.  The window is resizable; the whole layout scales with it.
 
-```bat
-.venv\Scripts\python train.py --games 1000000 --td0-onpolicy
-```
+## How it works
 
-Two stages, both learning from the network's own afterstates only — no
-hand-coded strategy anywhere in the value function:
+### Architecture
 
-1. **TD(0) on uniform-random data** — broad afterstate coverage while the
-   value function is poor.
-2. **TD(0) on on-policy data** (`--td0-onpolicy`) — the learned n-tuple
-   policy itself plays the games. γ=1 (the afterstate MDP is undiscounted),
-   α=0.003.
+One engine, many consumers — game logic is never duplicated:
 
-Without `--td0-onpolicy`, stage 2 uses TD(λ) with replacing traces instead
-(the default: λ=0.8, α=0.01).  The shipped weights use the traceless
-configuration: measured TD(λ) runs on this architecture self-degraded once
-on-policy (peak p2048 0.686, sliding back under 0.35), while TD(0) held
-above 0.5 p2048 from 200k games on and never degraded — full evidence in
-`DECISIONS.md`.
+<p align="center">
+  <img src="docs/img/architecture.svg" alt="Architecture: engine, UI, fast simulator, agents" width="900">
+</p>
 
-Every 8,192 games the driver writes an **atomic** checkpoint
-(`results/checkpoints/train.npz`) plus a 512-game learning-curve row, so the
-run is interruption-proof: after a crash,
+| Module | Role |
+|---|---|
+| `tile2048/engine.py` | The rules: pure NumPy, seedable, zero UI imports.  Single source of truth for the UI *and* the agents. |
+| `tile2048/ui.py` | The pygame window: original palette and animation timings, slide/merge/pop animations planned *by the engine*, undo, overlays, hint and Watch-AI strips. |
+| `tile2048/fast.py` | Numba-jitted simulator over log2-code boards for training/evaluation throughput (~4,000 games/s); validated for rule equivalence against the engine. |
+| `tile2048/agents.py` | The agents: random and greedy baselines, the n-tuple network (learned), and expectimax search on the learned value. |
+| `play.py` / `train.py` / `evaluate.py` | The three one-command entry points. |
 
-```bat
-.venv\Scripts\python train.py --games 500000 --resume
-```
+### The AI in one picture
 
-continues from exactly where it stopped (same seeds, same stream — the seed
-sequence is a pure function of the game index). Pass `--games` on resume too:
-the budget is a command-line argument, and omitting it would silently shrink
-the run.
+2048 is modeled as an **afterstate MDP**: a state is the board right after a
+move but *before* the random spawn, the reward is the merge score, γ = 1, and
+a dead board is terminal.  The value function is an **n-tuple network** — 19
+four-cell patterns (4 rows, 4 columns, 9 2×2 blocks, 2 diagonals), each an
+exhaustive 65,536-entry table, evaluated in all 8 board orientations (D4
+symmetry, exact by construction) and averaged:
 
-Useful flags: `--alpha`, `--stage1`/`--stage2` (split the budget),
-`--td0-onpolicy` (traceless stage 2 — the shipped configuration),
-`--no-traces` (TD(0) end to end), `--model-out`.
+<p align="center">
+  <img src="docs/img/ntuple_layout.svg" alt="The 19 tuple patterns" width="900">
+</p>
 
-Plot the learning curves (dependency-free SVG writer, no matplotlib):
+Learning is **temporal difference on afterstates**: play games, and per
+transition nudge the tables by `delta = r' + V(A') − V(A)`
+(`delta = −V(A)` at game end).  Training runs in two stages — first TD(0) on
+uniform-random play for broad coverage, then the learned policy plays
+on-policy.  The shipped configuration is traceless **TD(0) at α = 0.003**,
+chosen after TD(λ) was *measured* to degrade this architecture (details and
+numbers in [docs/ai_methodology.md](docs/ai_methodology.md) and
+[DECISIONS.md](DECISIONS.md)):
 
-```bat
-.venv\Scripts\python tools\plot_curves.py   # -> docs/learning_curves.svg
-```
+<p align="center">
+  <img src="docs/img/td_update.svg" alt="One TD update across all 152 slots" width="900">
+</p>
 
-## Evaluate
+At play time the agent needs **no search**: the optimal policy for this MDP
+is a one-ply look at afterstates, `argmax over d of  r_d + V(A_d)` — one
+table lookup per option, deterministic, ~98 games/s.  Depth-2 expectimax on
+the same learned value is available as a stretch mode (~0.85 games/s, see
+[Results](#results)).  The full end-to-end pipeline:
 
-```bat
-.venv\Scripts\python evaluate.py
-```
+<p align="center">
+  <img src="docs/img/pipeline.svg" alt="From seeds to shipped model" width="900">
+</p>
 
-Every agent plays the **same** 1,000 fixed game seeds (paired, reproducible:
-game *g* uses `7,000,000,000 + 7919·g`), reported in
-`results/eval_table.md` / `results/eval_log.json`. Expectimax is ~2 orders
-of magnitude slower per move, so it gets a smaller budget *by default* —
-the exact game count and the total moves played are stored in the JSON.
+## Results
 
-### Measured results
-
-Model: `models/ntuple_v1.npz`, trained on 1,000,000 games (3.84 h wall,
-72.3 games/s measured overall; final training probe avg 44,645, p2048
-84.8% on its own 512-game seed block).  Final evaluation on the 1,000
-shared seeds:
+`python evaluate.py` — every agent on the **same 1,000 game seeds**
+(splitmix64 block `base = 7×10⁹`, game *g* = `base + 7919·g`), shipped model,
+one CPU core:
 
 | agent | games | games/s | avg score | max | 512 | 1024 | 2048 | 4096 | 8192 |
 |---|---|---|---|---|---|---|---|---|---|
-| random                 |  1000 | 4204.39 |    1084 |   3040  |   0.0% |   0.0% |   0.0% |   0.0% |   0.0% |
-| greedy                 |  1000 | 1294.84 |    3102 |  11568  |  14.3% |   0.1% |   0.0% |   0.0% |   0.0% |
-| ntuple                 |  1000 |   98.11 |   43356 | 117060  |  99.5% |  95.1% |  82.0% |  43.7% |   0.2% |
-| expectimax             |    32 |    0.85 |   77718 | 148148  | 100.0% | 100.0% |  96.9% |  87.5% |  15.6% |
+| random | 1,000 | 4,204 | 1,084 | 3,040 | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| greedy | 1,000 | 1,295 | 3,102 | 11,568 | 14.3% | 0.1% | 0.0% | 0.0% | 0.0% |
+| **ntuple (shipped)** | 1,000 | 98.1 | **43,356** | 117,060 | 99.5% | 95.1% | **82.0%** | 43.7% | 0.2% |
+| expectimax (depth 2) | 32 | 0.85 | 77,718 | 148,148 | 100.0% | 100.0% | 96.9% | 87.5% | 15.6% |
 
-The n-tuple network alone reaches **2048 in 82.0%** of games with no search
-(criterion: ≥80%).  The depth-2 expectimax stretch — 32 games, 112,591 moves
-played, stated because it runs ~100× slower per move — pushes to 87.5%
-p4096 and 15.6% p8192.
+The success criterion — *the trained model reaches 2048 in ≥ 80% of
+evaluation games without search* — is **met: 82.0%**.  Expectimax on the
+learned value pushes the stretch targets further (4096: 87.5%, 8192: 15.6%).
 
-## Design decisions
+The 1,000,000-game training run that produced the shipped weights took
+13,832.5 s (3.84 h) on one core.  The learning curve — probe average score
+and per-tile reach rates, probed every 8,192 games on a fixed 512-seed block
+disjoint from training:
 
-The full reasoning lives in `DECISIONS.md` (environment, engine contract,
-animations, the two Numba dispatch traps found and fixed, the probe-buffer
-aliasing bug caught by the train-vs-play diff harness, the n-tuple + D4
-symmetry design, TD details, checkpointing, and the Phase 4 Watch-AI
-animation deviation). Highlights:
+<p align="center">
+  <img src="docs/img/learning_curves.svg" alt="Learning curves: scores and 2048 reach rate" width="900">
+</p>
 
-- **One engine, many consumers.** The UI and every agent go through the same
-  rules; the fast simulator is validated for rule equivalence against it,
-  not by RNG-stream identity (its splitmix64 stream differs by design).
-- **Afterstates as the MDP.** V is learned on boards *after* the move but
-  before the spawn; TD corrections arrive one step later. This is the
-  standard n-tuple-2048 formulation and halves the branching factor vs
-  state-based RL.
-- **D4 symmetry by augmentation.** 19 n-tuples (4 rows, 4 cols, 9 2×2 blocks,
-  2 diagonals) share one 65,536-entry table evaluated on all 8 orientations,
-  so V is exactly invariant to rotating/flipping the board — 8× the data per
-  update with 8× fewer parameters to store.
-- **Determinism everywhere.** Every number reported in this README comes
-  from a fixed seed block; training, probes, and final evaluation use
-  disjoint blocks, so training never sees an evaluation game.
+> Regenerate with `python tools/plot_curves.py` (reads
+> `results/curves/train_curve.csv`, writes the SVG — no matplotlib).
+
+## Training
+
+```bash
+python train.py                                        # default: 200k games
+python train.py --games 1000000 --td0-onpolicy --alpha 0.003   # the shipped config (~3.8 h)
+python train.py --resume                               # continue from results/checkpoints
+```
+
+Two stages over disjoint seed blocks (stage 1: TD(0) on uniform-random data;
+stage 2: on-policy data from the learned policy, TD(0) with `--td0-onpolicy`).
+Everything is deterministic and crash-safe: games come from fixed seed blocks,
+checkpoints are written atomically after every 8,192-game batch, and `--resume`
+regenerates the exact same seed stream.  Outputs: `results/checkpoints/`,
+`results/curves/train_curve.csv`, `results/train_log.json`, and the final
+weights at `models/ntuple_v1.npz`.  Only measured numbers are written
+anywhere.
+
+## Evaluation
+
+```bash
+python evaluate.py                                      # 1,000 shared seeds + 32 expectimax games
+python evaluate.py --games 500 --expectimax-depth 3 --expectimax-games 8
+```
+
+All fast agents (random / greedy / n-tuple) play the *same* seed block, so
+the comparison is paired; expectimax is ~2 orders of magnitude slower per
+move and gets a smaller, *stated* game budget.  Writes `results/eval_table.md`
+(the table above) and `results/eval_log.json`.
+
+## Project layout
+
+```text
+.
+├── play.py                 # play: human game, hints, Watch AI
+├── train.py                # train: two-stage TD curriculum
+├── evaluate.py             # evaluate: all agents on shared seeds
+├── requirements.txt        # pinned deps (Python 3.14 / Windows x64)
+├── DECISIONS.md            # running log of design decisions + measurements
+├── tile2048/
+│   ├── engine.py           # the rules — single source of truth
+│   ├── ui.py               # pygame window: palette, animations, undo, overlays
+│   ├── fast.py             # Numba-jitted simulator (training/eval throughput)
+│   └── agents.py           # random / greedy / n-tuple network / expectimax
+├── models/
+│   └── ntuple_v1.npz       # shipped weights (committed — playable as-is)
+├── docs/
+│   ├── ai_methodology.md   # the full AI write-up (start here)
+│   └── img/                # README screenshots + diagrams (PNG + SVG)
+├── tools/
+│   ├── smoke_test.py       # dependency/JIT smoke test
+│   ├── ui_smoke.py         # headless UI render exercise
+│   ├── diff_train_play.py  # train-vs-play divergence harness
+│   ├── smoke_expectimax.py # expectimax smoke check
+│   ├── smoke_expectimax_ref.py  # expectimax vs pure-Python reference tree
+│   ├── plot_curves.py      # learning-curve SVG from the training CSV
+│   ├── render_diagrams.py  # regenerate the docs/img/*.svg diagrams
+│   └── render_docs.py      # regenerate the README screenshots (headless)
+├── tests/                  # 118 pytest tests (engine, fast, agents, UI)
+└── results/                # generated artifacts (git-ignored)
+```
+
+## Tests
+
+```bash
+python -m pytest -q        # 118 tests, ~3 s, fully headless
+```
+
+Coverage includes: engine merge/slide semantics and undo replay; fast
+simulator rule-equivalence, spawn-distribution statistics, and Numba
+replay-parity; agent geometry (D4 closure, tuple packing), TD update modes,
+train-vs-play policy parity, and expectimax against a pure-Python reference
+tree; and the UI headlessly (animations, overlays, button hit-testing, help
+text fitting at five window sizes).  `tools/ui_smoke.py` additionally
+exercises real rendering of every animation phase; `tools/diff_train_play.py`
+pins training and evaluation to the same move-selection kernel.
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [docs/ai_methodology.md](docs/ai_methodology.md) | The AI end to end: afterstate MDP, n-tuple networks, TD(0)/TD(λ) with the measured evidence, expectimax, the fast simulator, and the evaluation protocol. |
+| [DECISIONS.md](DECISIONS.md) | Every design decision in order, with the measurements that drove it — including the two training runs that *failed* before the shipped configuration was chosen. |
 
 ## Limitations
 
-- The network is deliberately small (19 tables × 8 orientations of shared
-  weights): it reaches 2048 in 82% of games but, without search, rarely
-  pushes past 8192 (measured: 43.7% reach 4096, 0.2% reach 8192) —
-  expectimax (the `--expectimax-*` flags in `evaluate.py`) is the tool for
-  that (measured on its 32-game budget: 96.9% p2048, 87.5% p4096, 15.6%
-  p8192).
-- Training throughput is CPU-bound and drops as the policy strengthens
-  (games get longer): measured 72.3 games/s overall on the shipped 1M-game
-  run — 3.84 h wall. The jitted kernels share compiled code across games;
-  this project does not use multiprocessing.
-- The UI animation system is single-player-focused: Watch AI interrupts
-  animations by restarting them from the current board (documented in
-  `DECISIONS.md`) rather than queueing frames.
-- `pygame-ce` is used instead of upstream pygame because the pinned Python
-  (3.14) has no upstream-pygame wheel; the API surface used here is identical.
+- **CPU-only by design.**  No GPU, no deep RL; the n-tuple tables (~4.8 MB)
+  are the whole model.  Training takes hours, not minutes — but it needs
+  nothing but a laptop.
+- **Pattern-level generalization only.**  The network generalizes across
+  positions by sharing tables across the 8 symmetries; there is no
+  learning *between* tuples.  This is the standard n-tuple design, and it
+  works — 2048's structure is almost entirely local.
+- **Code clamping.**  Tiles above 2¹⁴ share the top packing slot for pattern
+  purposes; unreachable in the measured games (max tile seen: 8192+ in 0.2%
+  of 1,000-game evaluation).
+- **Expectimax is a stretch mode, not the product.**  Depth 2 costs ~1.2 s
+  per move; depth 3 multiplies the tree again.  The no-search agent is the
+  deliverable.
+- **Timings are from one machine** (Ryzen 7 7800X3D, Windows).  Relative
+  agent strengths are hardware-independent; absolute games/s are not.
+
+## References
+
+1. Szubert, I., & Li, W. K. (2014). *Temporal Difference Learning of N-Tuple
+   Networks for the Game of 2048.* IEEE CIG 2014. — The formulation this
+   project follows.
+2. Sutton, R. S., & Barto, A. G. (2018). *Reinforcement Learning: An
+   Introduction* (2nd ed.). MIT Press. — TD(0), TD(λ), eligibility traces.
+3. Cirulli, G. (2014). *2048.* — The original game; palette, animation
+   timings, and spawn distribution extracted from its source.
